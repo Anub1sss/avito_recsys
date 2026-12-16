@@ -16,7 +16,7 @@ VAL_DAY = 1
 # deterministic + фиксированные потоки: повторный запуск даёт те же модели
 BASE = dict(metric="ndcg", eval_at=[10], num_threads=12, verbose=-1, bagging_freq=1,
             deterministic=True, force_row_wise=True)
-MODELS = {
+ALL_MODELS = {
     "lr127": dict(objective="lambdarank", learning_rate=0.05, num_leaves=127, min_data_in_leaf=200,
                   feature_fraction=0.7, bagging_fraction=0.8, lambda_l2=10, lambdarank_truncation_level=30, seed=42),
     "lr255": dict(objective="lambdarank", learning_rate=0.05, num_leaves=255, min_data_in_leaf=100,
@@ -24,6 +24,8 @@ MODELS = {
     "bin127": dict(objective="binary", learning_rate=0.05, num_leaves=127, min_data_in_leaf=200,
                    feature_fraction=0.7, bagging_fraction=0.8, lambda_l2=10, seed=3),
 }
+# по умолчанию только финальная модель; MODELS=lr127,lr255,bin127 повторяет сравнение смесей
+MODELS = {k: ALL_MODELS[k] for k in os.environ.get("MODELS", "lr127").split(",")}
 
 
 def load_fold(d, feats=None, only_pos=True):
@@ -59,7 +61,9 @@ lab = pl.read_parquet(f"{W}/lab_{VAL_DAY}.parquet")
 labf = pl.read_parquet(f"{W}/labfull_{VAL_DAY}.parquet")
 log(f"features {len(feats)}; train {Xtr.shape}, groups {len(gtr)}; val {Xva.shape}")
 
-dtr = lgb.Dataset(Xtr, ytr, group=gtr, feature_name=feats, free_raw_data=False)
+# feature_pre_filter=False: один датасет на модели с разным min_data_in_leaf
+dtr = lgb.Dataset(Xtr, ytr, group=gtr, feature_name=feats, free_raw_data=False,
+                  params={"feature_pre_filter": False})
 dvp = lgb.Dataset(Xvp, yvp, group=gvp, reference=dtr)
 best, vs = {}, {}
 for name, p in MODELS.items():
@@ -98,7 +102,7 @@ del dtr, dvp
 Xa, ya, ga = np.vstack([Xtr, Xvp]), np.concatenate([ytr, yvp]), np.concatenate([gtr, gvp])
 del Xtr, Xva
 os.makedirs(OUT, exist_ok=True)
-da = lgb.Dataset(Xa, ya, group=ga, feature_name=feats)
+da = lgb.Dataset(Xa, ya, group=ga, feature_name=feats, params={"feature_pre_filter": False})
 files = []
 for name in chosen:
     n_it = int(best[name] * 1.1)

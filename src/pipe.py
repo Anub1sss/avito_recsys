@@ -13,6 +13,15 @@ def log(*a):
     print(f"[{time.strftime('%H:%M:%S')}]", *a, flush=True)
 
 
+def det_rank(v, over, tie="item_id", rnd=None):
+    """Порядковый ранг по убыванию v с разрывом ничьих по tie.
+    Не зависит от порядка строк, который в polars после join/group_by не фиксирован.
+    rnd: округление float-ключа, чтобы шум порядка суммирования не менял ранги."""
+    v = v.round(rnd) if rnd is not None else v
+    d = v.rank("dense", descending=True).over(over).cast(pl.Int64)
+    return (d * (1 << 33) + (pl.col(tie).cast(pl.Int64) + (1 << 31))).rank("ordinal").over(over)
+
+
 def load(D):
     cat = pl.read_parquet(f"{D}/catalog.parquet").rename(
         {"microcat_id": "mc", "region_id": "reg", "location_id": "loc"})
@@ -37,7 +46,7 @@ def attach_anchor(r, cat):
 def fold_requests(h, cat, T):
     """Как у организаторов: пара пользователь × (мкат, регион) с просмотрами за 6ч до T, якорь = последний просмотр."""
     w = h.filter((pl.col("ev") == 0) & pl.col("t").is_between(T - 6 * US_H, T, closed="left"))
-    last = (w.sort("t").group_by("user_id", "mc", "reg")
+    last = (w.sort("t", "item_id").group_by("user_id", "mc", "reg")
             .agg(pl.col("item_id").last().alias("anchor_item_id"), pl.col("t").last().alias("anchor_t")))
     return attach_anchor(last.select("user_id", "anchor_item_id", "anchor_t"), cat)
 
@@ -64,7 +73,7 @@ def covis_stream(hb, T, days):
     """Поток событий пользователя внутри пары (мкат, регион), подряд идущие повторы схлопнуты."""
     ev = (hb.filter(pl.col("t") >= T - days * US_D)
           .select("user_id", "mc", "reg", "item_id", "t", "ev")
-          .sort("user_id", "mc", "reg", "t"))
+          .sort("user_id", "mc", "reg", "t", "item_id", "ev"))
     newg = ((pl.col("user_id") != pl.col("user_id").shift(1)) | (pl.col("mc") != pl.col("mc").shift(1))
             | (pl.col("reg") != pl.col("reg").shift(1))).fill_null(True)
     ev = ev.with_columns(newg.alias("ng"))
@@ -91,7 +100,7 @@ def covis(hb, src_items, cat_items, T, days=14, K=10, max_dt=3 * US_H, topn=300,
         p = ev.select(
             pl.col("item_id").shift(k).alias("a"), pl.col("item_id").alias("b"),
             pl.col("ev").shift(k).alias("a_ev"), pl.col("ev").alias("b_ev"),
-            (-(T - pl.col("t")) / tau).exp().cast(pl.Float32).alias("dec"),
+            (-(T - pl.col("t")) / tau).exp().alias("dec"),
             ((pl.col("gid") == pl.col("gid").shift(k)) & ((pl.col("t") - pl.col("t").shift(k)) <= max_dt)).alias("ok"),
         ).filter(pl.col("ok") & (pl.col("a") != pl.col("b")))
         wk = 1.0 / k
@@ -100,8 +109,8 @@ def covis(hb, src_items, cat_items, T, days=14, K=10, max_dt=3 * US_H, topn=300,
         q = (pl.concat([fw, bw])
              .join(srcs, on="src", how="semi").join(dsts, on="dst", how="semi")
              .group_by("src", "dst")
-             .agg((pl.len() * wk).cast(pl.Float32).alias("w"), (pl.col("c").sum() * wk).cast(pl.Float32).alias("wc"),
-                  pl.len().cast(pl.Int32).alias("n"), (pl.col("dec").sum() * wk).cast(pl.Float32).alias("wr")))
+             .agg((pl.len() * wk).cast(pl.Float64).alias("w"), (pl.col("c").sum() * wk).cast(pl.Float64).alias("wc"),
+                  pl.len().cast(pl.Int32).alias("n"), (pl.col("dec").cast(pl.Float64).sum() * wk).alias("wr")))
         acc = q if acc is None else pl.concat([acc, q]).group_by("src", "dst").agg(
             pl.col("w").sum(), pl.col("wc").sum(), pl.col("n").sum(), pl.col("wr").sum())
     # «посмотрел A → написал по X» в пределах v2c_dt, до v2c_lags шагов назад; один раз на поток пользователя
@@ -116,15 +125,15 @@ def covis(hb, src_items, cat_items, T, days=14, K=10, max_dt=3 * US_H, topn=300,
         A.append(item[j2[ok2]]); B.append(item[i2[ok2]]); G.append(gid[i2[ok2]])
     v2c = (pl.DataFrame({"src": np.concatenate(A), "dst": np.concatenate(B), "g": np.concatenate(G)})
            .unique().join(srcs, on="src", how="semi").join(dsts, on="dst", how="semi")
-           .group_by("src", "dst").agg(pl.len().cast(pl.Float32).alias("v2c")))
+           .group_by("src", "dst").agg(pl.len().cast(pl.Float64).alias("v2c")))
     acc = acc.join(v2c, on=["src", "dst"], how="full", coalesce=True).with_columns(
         pl.col("w", "wc", "wr", "v2c").fill_null(0.0), pl.col("n").fill_null(0))
-    freq = ev.group_by("item_id").agg(pl.len().cast(pl.Float32).alias("f"))
+    freq = ev.group_by("item_id").agg(pl.len().cast(pl.Float64).alias("f"))
     acc = (acc.join(freq.rename({"item_id": "src", "f": "fs"}), on="src", how="left")
            .join(freq.rename({"item_id": "dst", "f": "fd"}), on="dst", how="left")
            .with_columns((pl.col("w") / (pl.col("fs").fill_null(1) * pl.col("fd").fill_null(1)).sqrt())
-                         .cast(pl.Float32).alias("cos")).drop("fs", "fd"))
-    acc = acc.filter((pl.col("w") + 3 * pl.col("wc") + 5 * pl.col("v2c")).rank("ordinal", descending=True).over("src") <= topn)
+                         .alias("cos")).drop("fs", "fd"))
+    acc = acc.filter(det_rank(pl.col("w") + 3 * pl.col("wc") + 5 * pl.col("v2c"), "src", tie="dst", rnd=9) <= topn)
     log(f"covis: {acc.height:,} pairs, {acc['src'].n_unique():,} src")
     return acc
 
@@ -135,7 +144,6 @@ def item_stats(hb, T, items=None):
     x = hb.filter(pl.col("t") >= T - 7 * US_D)
     if items is not None:
         x = x.join(items, on="item_id", how="semi")
-    age = pl.col("t") >= T
 
     def cnt(e, hours):
         return ((pl.col("ev") == e) & (pl.col("t") >= T - hours * US_H)).sum().cast(pl.Int32)
@@ -151,7 +159,6 @@ def item_stats(hb, T, items=None):
     )
     first = (hb.join(st.select("item_id"), on="item_id", how="semi").group_by("item_id")
              .agg(((T - pl.col("t").min()) / US_H).cast(pl.Float32).alias("it_age_h")))
-    del age
     return st.join(first, on="item_id", how="left").with_columns(
         (pl.col("it_c7d") / (pl.col("it_v7d") + 5)).cast(pl.Float32).alias("it_cr7d"),
         (pl.col("it_c3d") / (pl.col("it_v3d") + 5)).cast(pl.Float32).alias("it_cr3d"),
@@ -185,14 +192,14 @@ def build_candidates(hb, cat, r, T, n_src=20, n_hist=100, n_cv=200, n_pop=50, n_
     contacted = uh.filter(pl.col("ev") == 2).select("user_id", "item_id").unique()
 
     ui = uh.group_by("user_id", "item_id").agg(
-        pl.col("mc").last(), pl.col("reg").last(), pl.col("loc").last(),
+        pl.col("mc").sort_by("t", "ev").last(), pl.col("reg").sort_by("t", "ev").last(), pl.col("loc").sort_by("t", "ev").last(),
         (pl.col("ev") == 0).sum().cast(pl.Int32).alias("ui_views"),
         (pl.col("ev") == 1).sum().cast(pl.Int32).alias("ui_favs"),
         ((pl.col("ev") == 0) & (pl.col("t") >= T - 6 * US_H)).sum().cast(pl.Int32).alias("ui_v6h"),
         pl.col("t").max().alias("ui_last_t"), pl.col("t").min().alias("ui_first_t"))
     # всё, что пользователь трогал в паре якоря (и неактивное тоже: годится как источник covis)
     rh = (rq.join(ui, left_on=["user_id", "a_mc", "a_reg"], right_on=["user_id", "mc", "reg"])
-          .with_columns(pl.col("ui_last_t").rank("ordinal", descending=True).over("request_id").alias("ui_rank")))
+          .with_columns(det_rank(pl.col("ui_last_t"), "request_id").alias("ui_rank")))
     n_pair = rh.group_by("request_id").agg(pl.len().cast(pl.Int32).alias("rq_n_items"),
                                            pl.col("ui_views").sum().cast(pl.Int32).alias("rq_n_views"),
                                            (pl.col("ui_last_t") >= T - 6 * US_H).sum().cast(pl.Int32).alias("rq_n6h"))
@@ -229,7 +236,7 @@ def build_candidates(hb, cat, r, T, n_src=20, n_hist=100, n_cv=200, n_pop=50, n_
                 pl.len().cast(pl.Int32).alias("cv_nsrc"))
             .rename({"dst": "item_id"}))
     c_cv = (c_cv.with_columns((pl.col("cv_w") + 3 * pl.col("cv_wc") + 5 * pl.col("cv_v2c")).alias("cv_score"))
-            .with_columns(pl.col("cv_score").rank("ordinal", descending=True).over("request_id").alias("cv_rank"))
+            .with_columns(det_rank(pl.col("cv_score"), "request_id", rnd=9).alias("cv_rank"))
             .filter(pl.col("cv_rank") <= n_cv))
 
     # второй шаг по графу: соседи лучших кандидатов первого шага
@@ -246,7 +253,7 @@ def build_candidates(hb, cat, r, T, n_src=20, n_hist=100, n_cv=200, n_pop=50, n_
               pl.len().cast(pl.Int32).alias("cv2_n"))
           .rename({"dst": "item_id"})
           .with_columns((pl.col("cv2_w") + 5 * pl.col("cv2_v2c")).alias("cv2_score"))
-          .with_columns(pl.col("cv2_score").rank("ordinal", descending=True).over("request_id").alias("cv2_rank"))
+          .with_columns(det_rank(pl.col("cv2_score"), "request_id", rnd=9).alias("cv2_rank"))
           .filter(pl.col("cv2_rank") <= 400))
     del cv2
 
@@ -254,12 +261,12 @@ def build_candidates(hb, cat, r, T, n_src=20, n_hist=100, n_cv=200, n_pop=50, n_
     if ist is None:
         ist = item_stats(hb, T, cat_p.select("item_id"))
     ip = cat_p.join(ist, on="item_id", how="inner")
-    pop = (ip.with_columns(pl.col("it_c3d").rank("ordinal", descending=True).over("mc", "reg").alias("pop_rank"),
-                           pl.col("it_v6h").rank("ordinal", descending=True).over("mc", "reg").alias("hot_rank"))
+    pop = (ip.with_columns(det_rank(pl.col("it_c3d"), ["mc", "reg"]).alias("pop_rank"),
+                           det_rank(pl.col("it_v6h"), ["mc", "reg"]).alias("hot_rank"))
            .filter((pl.col("pop_rank") <= n_pop) | (pl.col("hot_rank") <= n_hot))
            .select("item_id", "mc", "reg", "pop_rank", "hot_rank"))
-    loc = (ip.with_columns(pl.col("it_c3d").rank("ordinal", descending=True).over("mc", "reg", "loc").alias("loc_rank"),
-                           pl.col("it_v1d").rank("ordinal", descending=True).over("mc", "reg", "loc").alias("lhot_rank"))
+    loc = (ip.with_columns(det_rank(pl.col("it_c3d"), ["mc", "reg", "loc"]).alias("loc_rank"),
+                           det_rank(pl.col("it_v1d"), ["mc", "reg", "loc"]).alias("lhot_rank"))
            .filter((pl.col("loc_rank") <= n_loc) | (pl.col("lhot_rank") <= 20))
            .select("item_id", "mc", "reg", "loc", "loc_rank", "lhot_rank"))
     c_pop = rq.select("request_id", "a_mc", "a_reg").join(pop, left_on=["a_mc", "a_reg"], right_on=["mc", "reg"]) \
@@ -341,10 +348,10 @@ def add_features(cand, hb, cat, T, ist):
         (pl.col("ul_views").fill_null(0) / pl.col("rq_n_views")).cast(pl.Float32).alias("ul_vshare"),
         (pl.col("cv_v2c") / pl.col("cv_v2c").max().over("request_id")).cast(pl.Float32).alias("cv_v2c_rel"),
         (pl.col("cv_wr") / pl.col("cv_wr").max().over("request_id")).cast(pl.Float32).alias("cv_wr_rel"),
-        (pl.col("cv_cos").rank("average", descending=True).over("request_id") / n).cast(pl.Float32).alias("r_cos"),
+        (pl.col("cv_cos").round(9).rank("average", descending=True).over("request_id") / n).cast(pl.Float32).alias("r_cos"),
         (pl.col("cv2_score") / pl.col("cv2_score").max().over("request_id")).cast(pl.Float32).alias("cv2_rel"),
-        (pl.col("cv2_score").rank("average", descending=True).over("request_id") / n).cast(pl.Float32).alias("r_cv2"),
-        (pl.col("cv2_cos").rank("average", descending=True).over("request_id") / n).cast(pl.Float32).alias("r_cos2"),
+        (pl.col("cv2_score").round(9).rank("average", descending=True).over("request_id") / n).cast(pl.Float32).alias("r_cv2"),
+        (pl.col("cv2_cos").round(9).rank("average", descending=True).over("request_id") / n).cast(pl.Float32).alias("r_cos2"),
     )
     return f
 

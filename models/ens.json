@@ -1,0 +1,8 @@
+{
+ "models": [
+  "model_lr127.txt"
+ ],
+ "best": {
+  "lr127": 241
+ }
+}

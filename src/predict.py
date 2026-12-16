@@ -7,7 +7,7 @@ import time
 import lightgbm as lgb
 import polars as pl
 
-from pipe import CFG, DROP, covis_stream, item_stats, load, log, make_fold, test_requests, zblend
+from pipe import CFG, DROP, covis_stream, det_rank, item_stats, load, log, make_fold, test_requests, zblend
 
 D, MODEL, NAME, OUTF = sys.argv[1:5]
 CHUNK = int(sys.argv[5]) if len(sys.argv) > 5 else 70_000
@@ -44,7 +44,7 @@ for i in range(n_parts):
     sc = [mm.predict(X) for mm in models]
     del X
     f = f.with_columns(pl.Series("s", sc[0] if len(sc) == 1 else zblend(f.select("request_id"), sc)))
-    top = (f.with_columns(pl.col("s").rank("ordinal", descending=True).over("request_id").alias("rank"))
+    top = (f.with_columns(det_rank(pl.col("s"), "request_id").alias("rank"))
            .filter(pl.col("rank") <= 10).select("request_id", "item_id", "rank"))
     c = time.time()
     t_cand += b - a
@@ -63,13 +63,14 @@ if short.height:
     pop = (cat.join(short.select(pl.col("a_mc").alias("mc"), pl.col("a_reg").alias("reg")).unique(), on=["mc", "reg"], how="semi")
            .join(ist.select("item_id", "it_c3d", "it_v1d"), on="item_id", how="left")
            .with_columns(pl.col("it_c3d").fill_null(0), pl.col("it_v1d").fill_null(0))
-           .sort("it_c3d", "it_v1d", descending=True)
+           .sort(["it_c3d", "it_v1d", "item_id"], descending=[True, True, False])
            .group_by("mc", "reg", maintain_order=True).head(40))
     pad = (short.select("request_id", "user_id", "anchor_item_id", "a_mc", "a_reg", pl.col("len").fill_null(0).alias("have"))
            .join(pop, left_on=["a_mc", "a_reg"], right_on=["mc", "reg"])
            .filter(pl.col("item_id") != pl.col("anchor_item_id"))
            .join(contacted, on=["user_id", "item_id"], how="anti")
            .join(top.select("request_id", "item_id"), on=["request_id", "item_id"], how="anti")
+           .sort(["request_id", "it_c3d", "it_v1d", "item_id"], descending=[False, True, True, False])
            .with_columns((pl.col("have") + pl.int_range(pl.len()).over("request_id") + 1).alias("rank"))
            .filter(pl.col("rank") <= 10).select("request_id", "item_id", pl.col("rank").cast(top["rank"].dtype)))
     top = pl.concat([top, pad])
