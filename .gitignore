@@ -1,0 +1,7 @@
+.venv/
+work*/
+out*/
+data/
+__pycache__/
+*.tmp
+.DS_Store
